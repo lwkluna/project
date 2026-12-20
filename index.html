@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Catacombs</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: sans-serif; }
+  #overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; color: #ddd;
+    background: rgba(0,0,0,0.75); cursor: pointer; text-align: center;
+  }
+  #overlay h1 { margin: 0 0 8px; letter-spacing: 3px; }
+  #overlay p { margin: 4px; opacity: 0.8; }
+  #status { margin-top: 16px; color: #e8b64c; }
+</style>
+</head>
+<body>
+<div id="overlay">
+  <h1>CATACOMBS</h1>
+  <p>Click to play</p>
+  <p>WASD = move &nbsp;|&nbsp; Mouse = look &nbsp;|&nbsp; Shift = sprint &nbsp;|&nbsp; Esc = pause</p>
+  <p id="status">Loading level...</p>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// ---------- SETTINGS (tweak these) ----------
+const LEVEL_FILE   = 'level.glb';
+const START_POS    = new THREE.Vector3(0, 0, 0); // where the player spawns (x, y, z)
+const EYE_HEIGHT   = 1.7;   // camera height above floor
+const WALK_SPEED   = 3;     // metres per second
+const SPRINT_SPEED = 5.5;
+const WALL_DIST    = 0.4;   // how close you can get to a wall
+// --------------------------------------------
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 20, 200); // dark creepy fade
+
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 100);
+camera.position.set(START_POS.x, START_POS.y + EYE_HEIGHT, START_POS.z);
+scene.add(camera);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+// Lights: dim ambient + a flashlight attached to the camera
+scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+const flashlight = new THREE.SpotLight(0xffe2b0, 60, 25, Math.PI / 5, 0.5, 1.5);
+flashlight.position.set(0, 0, 0);
+flashlight.target.position.set(0, 0, -1);
+camera.add(flashlight);
+camera.add(flashlight.target);
+
+// Controls
+const controls = new PointerLockControls(camera, document.body);
+const overlay = document.getElementById('overlay');
+overlay.addEventListener('click', () => controls.lock());
+controls.addEventListener('lock',   () => overlay.style.display = 'none');
+controls.addEventListener('unlock', () => overlay.style.display = 'flex');
+
+// Keyboard
+const keys = {};
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup',   e => keys[e.code] = false);
+
+// Load level
+const solids = []; // everything you can collide with
+const status = document.getElementById('status');
+new GLTFLoader().load(
+  LEVEL_FILE,
+  gltf => {
+    gltf.scene.traverse(obj => {
+      if (obj.isMesh) {
+        obj.material.side = THREE.DoubleSide; // so collision works from both sides
+        solids.push(obj);
+      }
+    });
+    scene.add(gltf.scene);
+    status.textContent = 'Ready!';
+  },
+  undefined,
+  err => {
+    console.error(err);
+    status.textContent = 'Could not load level.glb (are you running a local server?)';
+  }
+);
+
+// Collision helpers
+const raycaster = new THREE.Raycaster();
+const DOWN = new THREE.Vector3(0, -1, 0);
+
+function blocked(dir) {
+  // check at knee, waist and chest height so low walls/arches still count
+  for (const h of [0.4, 0.9, 1.4]) {
+    const origin = camera.position.clone();
+    origin.y = camera.position.y - EYE_HEIGHT + h;
+    raycaster.set(origin, dir);
+    raycaster.far = WALL_DIST;
+    if (raycaster.intersectObjects(solids, false).length > 0) return true;
+  }
+  return false;
+}
+
+function stickToFloor() {
+  const origin = camera.position.clone();
+  origin.y += 0.5;
+  raycaster.set(origin, DOWN);
+  raycaster.far = EYE_HEIGHT + 2;
+  const hit = raycaster.intersectObjects(solids, false)[0];
+  if (hit) camera.position.y = hit.point.y + EYE_HEIGHT;
+}
+
+// Game loop
+const clock = new THREE.Clock();
+const forward = new THREE.Vector3();
+const right = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  if (controls.isLocked && solids.length) {
+    const speed = (keys.ShiftLeft || keys.ShiftRight) ? SPRINT_SPEED : WALK_SPEED;
+    const fwdInput  = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+    const sideInput = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+
+    camera.getWorldDirection(forward);
+    forward.y = 0; forward.normalize();
+    right.crossVectors(forward, UP).normalize();
+
+    const move = new THREE.Vector3()
+      .addScaledVector(forward, fwdInput)
+      .addScaledVector(right, sideInput);
+
+    if (move.lengthSq() > 0) {
+      move.normalize().multiplyScalar(speed * dt);
+
+      // Move each axis separately so you slide along walls instead of sticking
+      if (move.x !== 0 && !blocked(new THREE.Vector3(Math.sign(move.x), 0, 0))) {
+        camera.position.x += move.x;
+      }
+      if (move.z !== 0 && !blocked(new THREE.Vector3(0, 0, Math.sign(move.z)))) {
+        camera.position.z += move.z;
+      }
+    }
+    stickToFloor();
+  }
+
+  renderer.render(scene, camera);
+}
+animate();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
