@@ -8,20 +8,46 @@
   #overlay {
     position: fixed; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; color: #ddd;
-    background: rgba(0,0,0,0.75); cursor: pointer; text-align: center;
+    background: rgba(0,0,0,0.75); cursor: pointer; text-align: center; z-index: 10;
   }
   #overlay h1 { margin: 0 0 8px; letter-spacing: 3px; }
   #overlay p { margin: 4px; opacity: 0.8; }
   #status { margin-top: 16px; color: #e8b64c; }
+  #hud { display: none; }
+  #crosshair {
+    position: fixed; left: 50%; top: 50%; width: 6px; height: 6px;
+    margin: -3px 0 0 -3px; border-radius: 50%; background: rgba(255,255,255,0.7);
+  }
+  #prompt {
+    position: fixed; left: 50%; top: 56%; transform: translateX(-50%);
+    color: #fff; background: rgba(0,0,0,0.55); padding: 6px 14px;
+    border-radius: 6px; font-size: 18px; display: none;
+  }
+  #message {
+    position: fixed; left: 50%; bottom: 12%; transform: translateX(-50%);
+    color: #f1e3b8; background: rgba(0,0,0,0.7); padding: 12px 22px;
+    border-radius: 8px; font-size: 20px; max-width: 70%; text-align: center;
+    opacity: 0; transition: opacity 0.4s;
+  }
+  #fade {
+    position: fixed; inset: 0; background: #000; opacity: 0;
+    pointer-events: none; z-index: 5; transition: opacity 0.7s;
+  }
 </style>
 </head>
 <body>
 <div id="overlay">
   <h1>CATACOMBS</h1>
   <p>Click to play</p>
-  <p>WASD = move &nbsp;|&nbsp; Mouse = look &nbsp;|&nbsp; Shift = sprint &nbsp;|&nbsp; Esc = pause</p>
+  <p>WASD = move &nbsp;|&nbsp; Mouse = look &nbsp;|&nbsp; Shift = sprint &nbsp;|&nbsp; E = interact &nbsp;|&nbsp; Esc = pause</p>
   <p id="status">Loading level...</p>
 </div>
+<div id="hud">
+  <div id="crosshair"></div>
+  <div id="prompt"></div>
+</div>
+<div id="message"></div>
+<div id="fade"></div>
 
 <script type="importmap">
 {
@@ -39,16 +65,20 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 // ---------- SETTINGS (tweak these) ----------
 const LEVEL_FILE   = 'level.glb';
-const START_POS    = new THREE.Vector3(0, 0, 0); // where the player spawns (x, y, z)
-const EYE_HEIGHT   = 1.7;   // camera height above floor
-const WALK_SPEED   = 3;     // metres per second
-const SPRINT_SPEED = 5.5;
-const WALL_DIST    = 0.4;   // how close you can get to a wall
+const START_POS    = new THREE.Vector3(0, 0, 0);
+const EYE_HEIGHT   = 1.7;
+const WALK_SPEED   = 6;
+const SPRINT_SPEED = 10;
+const WALL_DIST    = 0.4;
+const INTERACT_DIST = 2.5;  // how close you must be to interact
+const DOOR_LIFT     = 3;    // how high a door slides up (only used if a door has no Spawn marker)
+const FADE_TIME     = 700;  // ms to fade to black (keep in sync with CSS transition)
+const BLACK_TIME    = 1500; // ms the screen stays black
 // --------------------------------------------
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x87ceeb);
-scene.fog = new THREE.Fog(0x87ceeb, 20, 200); // dark creepy fade
+scene.background = new THREE.Color(0x050505);
+scene.fog = new THREE.Fog(0x050505, 2, 22);
 
 const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 100);
 camera.position.set(START_POS.x, START_POS.y + EYE_HEIGHT, START_POS.z);
@@ -59,7 +89,6 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 document.body.appendChild(renderer.domElement);
 
-// Lights: dim ambient + a flashlight attached to the camera
 scene.add(new THREE.AmbientLight(0xffffff, 0.35));
 const flashlight = new THREE.SpotLight(0xffe2b0, 60, 25, Math.PI / 5, 0.5, 1.5);
 flashlight.position.set(0, 0, 0);
@@ -70,24 +99,32 @@ camera.add(flashlight.target);
 // Controls
 const controls = new PointerLockControls(camera, document.body);
 const overlay = document.getElementById('overlay');
+const hud = document.getElementById('hud');
 overlay.addEventListener('click', () => controls.lock());
-controls.addEventListener('lock',   () => overlay.style.display = 'none');
-controls.addEventListener('unlock', () => overlay.style.display = 'flex');
+controls.addEventListener('lock',   () => { overlay.style.display = 'none'; hud.style.display = 'block'; });
+controls.addEventListener('unlock', () => { overlay.style.display = 'flex'; hud.style.display = 'none'; });
 
 // Keyboard
 const keys = {};
-addEventListener('keydown', e => keys[e.code] = true);
-addEventListener('keyup',   e => keys[e.code] = false);
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyE' && controls.isLocked) interact();
+});
+addEventListener('keyup', e => keys[e.code] = false);
 
-// Load level
-const solids = []; // everything you can collide with
+// ---------- LOAD LEVEL ----------
+const solids = [];
+const spawns = {};   // Spawn_ markers from Blender
 const status = document.getElementById('status');
 new GLTFLoader().load(
   LEVEL_FILE,
   gltf => {
     gltf.scene.traverse(obj => {
+      if ((obj.name || '').toLowerCase().startsWith('spawn')) {
+        (spawns[spawnKey(obj.name)] ||= []).push(obj);
+      }
       if (obj.isMesh) {
-        obj.material.side = THREE.DoubleSide; // so collision works from both sides
+        obj.material.side = THREE.DoubleSide;
         solids.push(obj);
       }
     });
@@ -101,12 +138,166 @@ new GLTFLoader().load(
   }
 );
 
-// Collision helpers
+// ---------- INTERACTION SYSTEM ----------
+// Name objects in Blender starting with one of these words:
+//   Key_..  Door_..  LockedDoor_..  Chest_..  Note_..
+const TYPES = ['lockeddoor', 'door', 'key', 'chest', 'note'];
+const PROMPTS = {
+  key: 'Press E to pick up',
+  door: 'Press E to open',
+  lockeddoor: 'Press E to open',
+  chest: 'Press E to open chest',
+  note: 'Press E to read'
+};
+
+const state = { hasKey: false, busy: false };   // add more things you collect here
+const openingDoors = [];           // doors currently sliding open
+let target = null;                 // what you're looking at right now
+
+const promptEl = document.getElementById('prompt');
+const messageEl = document.getElementById('message');
+const fadeEl = document.getElementById('fade');
+let msgTimer;
+
+function showMessage(text, ms = 3500) {
+  messageEl.textContent = text;
+  messageEl.style.opacity = 1;
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(() => messageEl.style.opacity = 0, ms);
+}
+
+function getType(name) {
+  const n = (name || '').toLowerCase();
+  return TYPES.find(t => n.startsWith(t));
+}
+
+// Walk up from the mesh you hit until we find an object with a matching name
+function findInteractable(obj) {
+  while (obj) {
+    const type = getType(obj.name);
+    if (type) return { root: obj, type };
+    obj = obj.parent;
+  }
+  return null;
+}
+
+function removeFromWorld(root) {
+  const set = new Set();
+  root.traverse(o => set.add(o));
+  for (let i = solids.length - 1; i >= 0; i--) {
+    if (set.has(solids[i])) solids.splice(i, 1);
+  }
+  root.removeFromParent();
+}
+
+const interactRay = new THREE.Raycaster();
+function updateTarget() {
+  interactRay.setFromCamera(new THREE.Vector2(0, 0), camera);
+  interactRay.far = INTERACT_DIST;
+  const hit = interactRay.intersectObjects(solids, false)[0];
+  target = hit ? findInteractable(hit.object) : null;
+
+  if (target) {
+    promptEl.textContent = PROMPTS[target.type];
+    promptEl.style.display = 'block';
+  } else {
+    promptEl.style.display = 'none';
+  }
+}
+
+// What happens when you press E. Edit these to change the game!
+function interact() {
+  if (!target || state.busy) return;
+  const { root, type } = target;
+  const text = root.userData.text; // custom text set in Blender (optional)
+
+  switch (type) {
+    case 'key':
+      state.hasKey = true;
+      removeFromWorld(root);
+      showMessage(text || 'You picked up a rusty key.');
+      break;
+
+    case 'door':
+      useDoor(root);
+      break;
+
+    case 'lockeddoor':
+      if (state.hasKey) {
+        state.hasKey = false;
+        useDoor(root);
+        showMessage('The key turns. The door creaks open...');
+      } else {
+        showMessage('It is locked. You need a key.');
+      }
+      break;
+
+    case 'chest':
+      if (root.userData.opened) {
+        showMessage('The chest is empty now.');
+      } else {
+        root.userData.opened = true;
+        showMessage(text || 'The chest is full of dust and old bones.', 5000);
+      }
+      break;
+
+    case 'note':
+      showMessage(text || 'The paper is blank.', 6000);
+      break;
+  }
+}
+
+// Door_1 pairs with Spawn_1, LockedDoor_A pairs with Spawn_A, etc.
+// Only the 2nd part of the name counts: Door_1, Spawn_1_A, Spawn_1_B all use "1"
+function spawnKey(name) {
+  return (name.split('_')[1] || '').toLowerCase();
+}
+
+// Fade to black, teleport behind the door, fade back in
+function useDoor(root) {
+  const options = spawns[spawnKey(root.name)];
+  if (!options || !options.length) { openDoor(root); return; }  // no markers -> just slide open
+
+  // go to the marker farthest from the player = the other side of the door
+  let dest = options[0], best = -1;
+  for (const o of options) {
+    const op = o.getWorldPosition(new THREE.Vector3());
+    const d = Math.hypot(op.x - camera.position.x, op.z - camera.position.z);
+    if (d > best) { best = d; dest = o; }
+  }
+
+  state.busy = true;
+  promptEl.style.display = 'none';
+  fadeEl.style.opacity = 1;
+
+  setTimeout(() => {
+    const p = dest.getWorldPosition(new THREE.Vector3());
+    camera.position.set(p.x, p.y + EYE_HEIGHT, p.z);
+  }, FADE_TIME);
+
+  setTimeout(() => {
+    fadeEl.style.opacity = 0;
+    state.busy = false;
+  }, FADE_TIME + BLACK_TIME);
+}
+
+function openDoor(root) {
+  if (root.userData.opening) return;
+  root.userData.opening = true;
+  // remove its collision right away so you can walk through
+  const set = new Set();
+  root.traverse(o => set.add(o));
+  for (let i = solids.length - 1; i >= 0; i--) {
+    if (set.has(solids[i])) solids.splice(i, 1);
+  }
+  openingDoors.push({ obj: root, targetY: root.position.y + DOOR_LIFT });
+}
+
+// ---------- COLLISION HELPERS ----------
 const raycaster = new THREE.Raycaster();
 const DOWN = new THREE.Vector3(0, -1, 0);
 
 function blocked(dir) {
-  // check at knee, waist and chest height so low walls/arches still count
   for (const h of [0.4, 0.9, 1.4]) {
     const origin = camera.position.clone();
     origin.y = camera.position.y - EYE_HEIGHT + h;
@@ -126,7 +317,7 @@ function stickToFloor() {
   if (hit) camera.position.y = hit.point.y + EYE_HEIGHT;
 }
 
-// Game loop
+// ---------- GAME LOOP ----------
 const clock = new THREE.Clock();
 const forward = new THREE.Vector3();
 const right = new THREE.Vector3();
@@ -136,7 +327,14 @@ function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
 
-  if (controls.isLocked && solids.length) {
+  // slide doors open
+  for (let i = openingDoors.length - 1; i >= 0; i--) {
+    const d = openingDoors[i];
+    d.obj.position.y += (d.targetY - d.obj.position.y) * Math.min(1, dt * 2);
+    if (Math.abs(d.targetY - d.obj.position.y) < 0.01) openingDoors.splice(i, 1);
+  }
+
+  if (controls.isLocked && solids.length && !state.busy) {
     const speed = (keys.ShiftLeft || keys.ShiftRight) ? SPRINT_SPEED : WALK_SPEED;
     const fwdInput  = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
     const sideInput = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
@@ -151,8 +349,6 @@ function animate() {
 
     if (move.lengthSq() > 0) {
       move.normalize().multiplyScalar(speed * dt);
-
-      // Move each axis separately so you slide along walls instead of sticking
       if (move.x !== 0 && !blocked(new THREE.Vector3(Math.sign(move.x), 0, 0))) {
         camera.position.x += move.x;
       }
@@ -161,6 +357,7 @@ function animate() {
       }
     }
     stickToFloor();
+    updateTarget();
   }
 
   renderer.render(scene, camera);
